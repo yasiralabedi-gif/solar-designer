@@ -1,0 +1,172 @@
+# يبني تطبيق الأندرويد (APK) وبرنامج ويندوز (EXE) من index.html وينشرهما في صفحة Releases
+name: Build APK and EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['index.html', '.github/workflows/build-apps.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bundle the app with its libraries (works offline)
+        run: |
+          mkdir -p www/lib
+          cp index.html manifest.webmanifest icon-*.png www/
+          curl -fsSL -o www/lib/three.min.js https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js
+          curl -fsSL -o www/lib/OrbitControls.js https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js
+          curl -fsSL -o www/lib/jspdf.umd.min.js https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
+          curl -fsSL -o www/lib/jszip.min.js https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js
+          sed -i \
+            -e 's#https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js#lib/three.min.js#' \
+            -e 's#https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js#lib/OrbitControls.js#' \
+            -e 's#https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js#lib/jspdf.umd.min.js#' \
+            -e 's#https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js#lib/jszip.min.js#' \
+            www/index.html
+          grep -c 'lib/three.min.js' www/index.html
+      - uses: actions/upload-artifact@v4
+        with: { name: www, path: www }
+
+  android:
+    needs: web
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: app/capacitor } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write Android app settings
+        working-directory: .
+        run: |
+          mkdir -p app/capacitor
+          cat > app/capacitor/package.json <<'JSON'
+          {
+            "name": "solar-designer-android",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^6.2.0",
+              "@capacitor/cli": "^6.2.0",
+              "@capacitor/core": "^6.2.0",
+              "@capacitor/filesystem": "^6.0.2",
+              "@capacitor/share": "^6.0.3"
+            },
+            "devDependencies": { "@capacitor/assets": "^3.0.5" }
+          }
+          JSON
+          cat > app/capacitor/capacitor.config.json <<'JSON'
+          {
+            "appId": "com.ishraqalwadq.solardesigner",
+            "appName": "مخطط الألواح الشمسية",
+            "webDir": "www",
+            "server": { "androidScheme": "https" },
+            "android": { "allowMixedContent": false }
+          }
+          JSON
+      - uses: actions/download-artifact@v4
+        with: { name: www, path: app/capacitor/www }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Create Android project
+        run: |
+          npm install
+          npx cap add android
+          mkdir -p assets && cp www/icon-512.png assets/icon-only.png && cp www/icon-512.png assets/icon-foreground.png
+          printf '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><rect width="1024" height="1024" fill="#1a237e"/></svg>' > assets/icon-background.svg
+          npx @capacitor/assets generate --android || echo "icon generation skipped"
+          npx cap sync android
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../../../SolarDesigner.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: SolarDesigner-APK, path: SolarDesigner.apk }
+
+  windows:
+    needs: web
+    runs-on: windows-latest
+    defaults: { run: { working-directory: app/electron } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write Windows app settings
+        working-directory: .
+        shell: bash
+        run: |
+          mkdir -p app/electron
+          cat > app/electron/package.json <<'JSON'
+          {
+            "name": "solar-designer",
+            "version": "1.0.0",
+            "description": "Solar panel & steel structure 3D layout - Ishraq Al-Wadq",
+            "main": "main.js",
+            "author": "Ishraq Al-Wadq",
+            "scripts": { "dist": "electron-builder --win --publish never" },
+            "devDependencies": { "electron": "^31.7.7", "electron-builder": "^24.13.3" },
+            "build": {
+              "appId": "com.ishraqalwadq.solardesigner",
+              "productName": "SolarDesigner",
+              "directories": { "output": "dist" },
+              "files": ["main.js", "www/**/*"],
+              "win": { "target": ["nsis", "portable"], "icon": "www/icon-512.png" },
+              "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "artifactName": "SolarDesigner-Setup.exe", "shortcutName": "مخطط الألواح الشمسية" },
+              "portable": { "artifactName": "SolarDesigner-Portable.exe" }
+            }
+          }
+          JSON
+          cat > app/electron/main.js <<'JS'
+          // برنامج الحاسوب (ويندوز): نافذة تعرض مخطط الألواح الشمسية من الملفات المحلية
+          const { app, BrowserWindow, shell } = require('electron');
+          const path = require('path');
+          function createWindow() {
+            const win = new BrowserWindow({
+              width: 1400, height: 900, minWidth: 900, minHeight: 600,
+              title: 'مخطط الألواح الشمسية — إشراق الودق',
+              icon: path.join(__dirname, 'www', 'icon-512.png'),
+              autoHideMenuBar: true,
+              webPreferences: { contextIsolation: true, sandbox: true }
+            });
+            win.loadFile(path.join(__dirname, 'www', 'index.html'));
+            // الروابط الخارجية (خرائط Google) تفتح في المتصفح
+            win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+          }
+          app.whenReady().then(createWindow);
+          app.on('window-all-closed', () => app.quit());
+          JS
+      - uses: actions/download-artifact@v4
+        with: { name: www, path: app/electron/www }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Build EXE
+        run: |
+          npm install
+          npm run dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SolarDesigner-EXE
+          path: |
+            app/electron/dist/SolarDesigner-Setup.exe
+            app/electron/dist/SolarDesigner-Portable.exe
+
+  release:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, pattern: SolarDesigner-*, merge-multiple: true }
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: مخطط الألواح الشمسية v1.${{ github.run_number }}
+          body: |
+            - SolarDesigner.apk : تطبيق الأندرويد (ثبّته بعد السماح بالتثبيت من مصادر غير معروفة)
+            - SolarDesigner-Setup.exe : برنامج ويندوز بالتثبيت
+            - SolarDesigner-Portable.exe : برنامج ويندوز يعمل مباشرة بدون تثبيت
+          files: out/*
